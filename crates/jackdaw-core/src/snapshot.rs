@@ -799,10 +799,90 @@ pub fn view(gs: &GameState, name: &str) -> Option<Value> {
     })
 }
 
+/// The snapshot's `current_round` section.
+fn current_round_json(gs: &GameState) -> Value {
+    let cr = &gs.current_round;
+    json!({
+        "hands_left": num(cr.hands_left),
+        "hands_played": num(cr.hands_played),
+        "discards_left": num(cr.discards_left),
+        "discards_used": num(cr.discards_used),
+        "reroll_cost": num(cr.reroll_cost),
+        "reroll_cost_increase": num(cr.reroll_cost_increase),
+        "free_rerolls": num(cr.free_rerolls),
+        "jokers_purchased": num(cr.jokers_purchased),
+        "voucher": cr.voucher.map(CenterId::key),
+        "most_played_poker_hand": cr.most_played_poker_hand.name(),
+        "idol_card": {"suit": cr.idol_card.0.name(), "rank": cr.idol_card.1.name(), "id": cr.idol_card.1.id()},
+        "mail_card": {"rank": cr.mail_card.name(), "id": cr.mail_card.id()},
+        "ancient_card": {"suit": cr.ancient_card.map(Suit::name)},
+        "castle_card": {"suit": cr.castle_card.name()},
+    })
+}
+
+/// The snapshot's `consumeable_usage` section.
+fn consumeable_usage_json(gs: &GameState) -> Value {
+    json!({
+        "by_key": Value::Object(gs.consumeable_usage.by_key.iter().map(|(k, v)| ((*k).to_owned(), num(*v))).collect()),
+        "totals": Value::Object(gs.consumeable_usage.totals.iter().map(|(k, v)| (k.clone(), num(*v))).collect()),
+    })
+}
+
+/// The parts of the snapshot that decide what a hand scores, as [`export`] writes them:
+/// `current_round`, `consumeable_usage`, three fields of `game`, and `areas` with only the
+/// fields of each card that scoring reads. The cards out of view (the deck, the discard pile
+/// and the play area), which count only toward deck-wide tallies, keep `center` and `base.id`.
+/// It can't be imported.
+pub fn scoring(gs: &GameState) -> Value {
+    let id = |c: &Card| {
+        c.base
+            .as_ref()
+            .map_or(Value::Null, |b| json!({"id": b.id()}))
+    };
+    let card = |c: &Card| {
+        json!({
+            "sort_id": c.sort_id,
+            "center": c.center.key(),
+            "base": id(c),
+            "ability": ability_json(c),
+            "edition": edition_json(&c.edition),
+            "debuff": c.debuff,
+        })
+    };
+    let areas: Map<String, Value> = AreaId::ALL
+        .iter()
+        .map(|&a| {
+            let counted = matches!(a, AreaId::Deck | AreaId::Discard | AreaId::Play);
+            let cards: Vec<Value> = gs
+                .areas
+                .get(a)
+                .iter()
+                .map(|c| {
+                    if counted {
+                        json!({"center": c.center.key(), "base": id(c)})
+                    } else {
+                        card(c)
+                    }
+                })
+                .collect();
+            (a.name().to_owned(), Value::Array(cards))
+        })
+        .collect();
+    json!({
+        "game": {
+            "skips": num(gs.skips),
+            "starting_deck_size": num(gs.starting_deck_size),
+            "probabilities_normal": num(gs.probabilities_normal),
+        },
+        "current_round": current_round_json(gs),
+        "consumeable_usage": consumeable_usage_json(gs),
+        "areas": areas,
+    })
+}
+
 /// A snapshot of the whole run.
 pub fn export(gs: &GameState) -> Value {
     let rr = &gs.round_resets;
-    let cr = &gs.current_round;
     let slots3 = |f: &dyn Fn(BlindSlot) -> Value| -> Value {
         Value::Object(
             BlindSlot::ALL
@@ -916,22 +996,7 @@ pub fn export(gs: &GameState) -> Value {
             "blind_tags": blind_tags,
             "boss_rerolled": rr.boss_rerolled,
         },
-        "current_round": {
-            "hands_left": num(cr.hands_left),
-            "hands_played": num(cr.hands_played),
-            "discards_left": num(cr.discards_left),
-            "discards_used": num(cr.discards_used),
-            "reroll_cost": num(cr.reroll_cost),
-            "reroll_cost_increase": num(cr.reroll_cost_increase),
-            "free_rerolls": num(cr.free_rerolls),
-            "jokers_purchased": num(cr.jokers_purchased),
-            "voucher": cr.voucher.map(CenterId::key),
-            "most_played_poker_hand": cr.most_played_poker_hand.name(),
-            "idol_card": {"suit": cr.idol_card.0.name(), "rank": cr.idol_card.1.name(), "id": cr.idol_card.1.id()},
-            "mail_card": {"rank": cr.mail_card.name(), "id": cr.mail_card.id()},
-            "ancient_card": {"suit": cr.ancient_card.map(Suit::name)},
-            "castle_card": {"suit": cr.castle_card.name()},
-        },
+        "current_round": current_round_json(gs),
         "round_bonus": {"next_hands": num(gs.round_bonus.next_hands), "discards": num(gs.round_bonus.discards)},
         "blind": blind_json(gs),
         "hands": hands_json(gs),
@@ -943,10 +1008,7 @@ pub fn export(gs: &GameState) -> Value {
             "pool_flags": Value::Object(gs.sets.pool_flags.iter().map(|(k, v)| (k.clone(), lua_value_json(v))).collect()),
             "bosses_used": Value::Object(gs.sets.bosses_used.iter().map(|(b, v)| (b.key().to_owned(), num(v))).collect()),
         },
-        "consumeable_usage": {
-            "by_key": Value::Object(gs.consumeable_usage.by_key.iter().map(|(k, v)| ((*k).to_owned(), num(*v))).collect()),
-            "totals": Value::Object(gs.consumeable_usage.totals.iter().map(|(k, v)| (k.clone(), num(*v))).collect()),
-        },
+        "consumeable_usage": consumeable_usage_json(gs),
         "areas": areas_json(gs),
         "pack": pack_json(gs),
         "rng": {

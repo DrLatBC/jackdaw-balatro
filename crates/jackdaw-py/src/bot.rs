@@ -31,6 +31,11 @@ pub(crate) fn bot_view(game: &jackdaw_core::game::Game) -> PyResult<String> {
     encode(&view::gamestate(Source::Run(game)))
 }
 
+/// The compact gamestate view of a run ([`view::compact`]), as JSON text.
+pub(crate) fn bot_view_compact(game: &jackdaw_core::game::Game) -> PyResult<String> {
+    encode(&view::compact(game))
+}
+
 pub(crate) fn parse_legality(name: Option<&str>) -> PyResult<Legality> {
     match name {
         None => Ok(Legality::Vanilla),

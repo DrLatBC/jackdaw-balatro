@@ -531,6 +531,17 @@ impl Game {
         bot::bot_view(&self.inner)
     }
 
+    /// ``bot_view`` with the draw pile counted (``cards.tally``) instead of listed, and
+    /// without the hands' examples.
+    fn bot_view_compact(&self) -> PyResult<String> {
+        bot::bot_view_compact(&self.inner)
+    }
+
+    /// The snapshot's sections and card fields that decide what a hand scores (JSON text).
+    fn scoring_snapshot(&self) -> String {
+        jackdaw_core::snapshot::scoring(&self.inner.gs).to_string()
+    }
+
     /// The BalatroBot request that performs an action (tape form, JSON text):
     /// ``(method, params_json)``, or ``None`` for a sim-only action.
     fn bot_translate(&self, action: &str) -> PyResult<Option<(String, String)>> {

@@ -28,7 +28,7 @@
 //!   failed `load` has deleted the run the state is `UNKNOWN` (`G.STATE = -1`).
 
 use jackdaw_core::area::AreaId;
-use jackdaw_core::card::{Card, EditionKind, Facing, Seal};
+use jackdaw_core::card::{Card, EditionKind, Facing, Seal, Suit};
 use jackdaw_core::game::Game;
 use jackdaw_core::hand_eval::HandType;
 use jackdaw_core::state::{BlindSlot, GameState};
@@ -224,6 +224,52 @@ fn area(game: &Game, id: AreaId, limit: f64, highlighted_limit: f64) -> Json {
     ])
 }
 
+/// The enhancements, editions and seals [`deck_tally`] counts, in its order.
+const TALLY_ENHANCEMENTS: [&str; 8] = [
+    "BONUS", "MULT", "WILD", "GLASS", "STEEL", "STONE", "GOLD", "LUCKY",
+];
+const TALLY_EDITIONS: [EditionKind; 3] = [
+    EditionKind::Foil,
+    EditionKind::Holo,
+    EditionKind::Polychrome,
+];
+const TALLY_SEALS: [Seal; 4] = [Seal::Gold, Seal::Red, Seal::Blue, Seal::Purple];
+const TALLY_SUITS: [Suit; 4] = [Suit::Spades, Suit::Hearts, Suit::Clubs, Suit::Diamonds];
+
+/// The draw pile's cards counted: by rank (2 to Ace) and suit (Spades, Hearts, Clubs,
+/// Diamonds; a Stone Card has neither), then by enhancement, edition and seal.
+fn deck_tally(game: &Game) -> Json {
+    const ENH: usize = 13 * 4;
+    const ED: usize = ENH + TALLY_ENHANCEMENTS.len();
+    const SEAL: usize = ED + TALLY_EDITIONS.len();
+    let mut out = [0u32; SEAL + TALLY_SEALS.len()];
+    for c in game.gs.areas.get(AreaId::Deck) {
+        let enh = enhancement(c);
+        if enh.as_deref() != Some("STONE")
+            && let Some(b) = &c.base
+            && let Some(s) = TALLY_SUITS.iter().position(|&s| s == b.suit)
+        {
+            out[(b.value as usize - 2) * 4 + s] += 1;
+        }
+        if let Some(i) = TALLY_ENHANCEMENTS
+            .iter()
+            .position(|&e| Some(e) == enh.as_deref())
+        {
+            out[ENH + i] += 1;
+        }
+        if let Some(i) = TALLY_EDITIONS
+            .iter()
+            .position(|&k| c.edition.as_ref().is_some_and(|e| e.kind == k))
+        {
+            out[ED + i] += 1;
+        }
+        if let Some(i) = TALLY_SEALS.iter().position(|&s| c.seal == Some(s)) {
+            out[SEAL + i] += 1;
+        }
+    }
+    Json::Arr(out.into_iter().map(|n| num(f64::from(n))).collect())
+}
+
 /// `extract_area` for a removed area: `cards` is gone, the last frame's count stays.
 fn stale_area((count, limit): (f64, f64)) -> Json {
     Json::obj([
@@ -250,22 +296,24 @@ fn example(h: HandType) -> Json {
 }
 
 /// `extract_hand_info(G.GAME.hands)`: all twelve hands, visible or not.
-fn hands(rows: impl Fn(HandType) -> (f64, f64, f64, f64, f64)) -> Json {
+fn hands(examples: bool, rows: impl Fn(HandType) -> (f64, f64, f64, f64, f64)) -> Json {
     Json::Obj(
         HandType::ALL
             .into_iter()
             .map(|h| {
                 let (level, chips, mult, played, played_this_round) = rows(h);
-                let row = Json::obj([
+                let mut row = vec![
                     ("order", num(f64::from(HANDS[h.index()].order))),
                     ("level", num(level)),
                     ("chips", num(chips)),
                     ("mult", num(mult)),
                     ("played", num(played)),
                     ("played_this_round", num(played_this_round)),
-                    ("example", example(h)),
-                ]);
-                (h.name().to_owned(), row)
+                ];
+                if examples {
+                    row.push(("example", example(h)));
+                }
+                (h.name().to_owned(), Json::obj(row))
             })
             .collect(),
     )
@@ -392,17 +440,26 @@ pub fn gamestate(src: Source) -> Json {
         Source::Deleted(g) => (Some(&g.gs), None),
     };
     match gs {
-        Some(gs) => run_fields(gs, matches!(src, Source::Deleted(_)), &mut out),
+        Some(gs) => run_fields(gs, matches!(src, Source::Deleted(_)), false, &mut out),
         None => menu_fields(&mut out),
     }
     if let Some(g) = game {
-        area_fields(g, &mut out);
+        area_fields(g, false, &mut out);
     }
     Json::obj(out)
 }
 
+/// [`gamestate`] of a run without its two bulky parts: the draw pile's `cards` (its `tally`,
+/// [`deck_tally`], stands in) and the hands' `example`s. Every other field is the same.
+pub fn compact(g: &Game) -> Json {
+    let mut out = vec![("state", Json::str(state_name(Source::Run(g))))];
+    run_fields(&g.gs, false, true, &mut out);
+    area_fields(g, true, &mut out);
+    Json::obj(out)
+}
+
 /// The `G.GAME` fields of a run.
-fn run_fields(gs: &GameState, deleted: bool, out: &mut Vec<(&'static str, Json)>) {
+fn run_fields(gs: &GameState, deleted: bool, compact: bool, out: &mut Vec<(&'static str, Json)>) {
     out.push(("round_num", num(gs.round)));
     out.push(("ante_num", num(gs.round_resets.ante)));
     out.push(("money", num(gs.dollars)));
@@ -428,7 +485,7 @@ fn run_fields(gs: &GameState, deleted: bool, out: &mut Vec<(&'static str, Json)>
     ));
     out.push((
         "hands",
-        hands(|h| {
+        hands(!compact, |h| {
             let s = gs.hand(h);
             (s.level, s.chips, s.mult, s.played, s.played_this_round)
         }),
@@ -475,7 +532,7 @@ fn menu_fields(out: &mut Vec<(&'static str, Json)>) {
     out.push(("used_vouchers", Json::Obj(Vec::new())));
     out.push((
         "hands",
-        hands(|h| {
+        hands(true, |h| {
             let base = &HANDS[h.index()];
             (1.0, base.s_chips, base.s_mult, 0.0, 0.0)
         }),
@@ -509,14 +566,27 @@ fn menu_fields(out: &mut Vec<(&'static str, Json)>) {
 }
 
 /// The card areas of a run in progress.
-fn area_fields(g: &Game, out: &mut Vec<(&'static str, Json)>) {
+fn area_fields(g: &Game, compact: bool, out: &mut Vec<(&'static str, Json)>) {
     let gs = &g.gs;
     out.push(("jokers", area(g, AreaId::Jokers, gs.joker_slots, 1.0)));
     out.push((
         "consumables",
         area(g, AreaId::Consumables, gs.consumable_slots, 1.0),
     ));
-    out.push(("cards", area(g, AreaId::Deck, g.rt.areas.deck_limit, 5.0)));
+    let deck_limit = g.rt.areas.deck_limit;
+    out.push((
+        "cards",
+        if compact {
+            Json::obj([
+                ("count", count(gs.areas.get(AreaId::Deck).len())),
+                ("limit", num(deck_limit)),
+                ("tally", deck_tally(g)),
+                ("highlighted_limit", num(5.0)),
+            ])
+        } else {
+            area(g, AreaId::Deck, deck_limit, 5.0)
+        },
+    ));
     out.push(("hand", area(g, AreaId::Hand, g.hand_limit(), 5.0)));
     if g.rt.shop_open {
         out.push(("shop", area(g, AreaId::ShopJokers, gs.shop_joker_max, 1.0)));
@@ -567,6 +637,28 @@ mod tests {
             crate::json::encode(v.get("used_vouchers").unwrap()).unwrap(),
             "[]"
         );
+    }
+
+    #[test]
+    fn compact_view_differs_only_in_deck_and_examples() {
+        let g = new_game("TEST123");
+        let full = gamestate(Source::Run(&g));
+        let small = compact(&g);
+        for key in ["state", "round", "blinds", "hand", "jokers", "money"] {
+            assert_eq!(full.get(key), small.get(key), "{key}");
+        }
+        let deck = small.get("cards").unwrap();
+        assert!(deck.get("cards").is_none());
+        assert_eq!(deck.get("count"), Some(&Json::Num(52.0)));
+        let Some(Json::Arr(tally)) = deck.get("tally") else {
+            panic!("no tally")
+        };
+        assert_eq!(tally.len(), 67);
+        assert!(tally[..52].iter().all(|n| *n == Json::Num(1.0)));
+        assert!(tally[52..].iter().all(|n| *n == Json::Num(0.0)));
+        let pair = small.get("hands").unwrap().get("Pair").unwrap();
+        assert!(pair.get("example").is_none());
+        assert_eq!(pair.get("chips"), Some(&Json::Num(10.0)));
     }
 
     #[test]
