@@ -31,7 +31,7 @@ use jackdaw_core::area::AreaId;
 use jackdaw_core::card::{Card, EditionKind, Facing, Seal, Suit};
 use jackdaw_core::game::Game;
 use jackdaw_core::hand_eval::HandType;
-use jackdaw_core::state::{BlindSlot, GameState};
+use jackdaw_core::state::{BlindSlot, GameState, Phase};
 use jackdaw_data::{BLINDS, BlindId, CenterSet, HANDS, TagId};
 
 use crate::json::Json;
@@ -270,6 +270,171 @@ fn deck_tally(game: &Game) -> Json {
     Json::Arr(out.into_iter().map(|n| num(f64::from(n))).collect())
 }
 
+/// The draw and discard piles' cards that differ from a plain card, each as `[rank, suit,
+/// enhancement, edition, seal, bonus chips, played this ante, in the discard pile]`: rank 2 to
+/// 14 and suit 1 to 4 ([`TALLY_SUITS`]'s order), both 0 for a Stone Card; the others count from
+/// 1 in the `TALLY_*` orders, 0 for none (edition 4 is Negative). A card is listed for an
+/// enhancement, edition, seal or bonus chips, or for having been played this ante while
+/// `pillar`. The order is the cards' faces', never the pile's.
+fn special_cards(game: &Game, pillar: bool) -> Json {
+    let mut rows: Vec<[u32; 8]> = Vec::new();
+    for (area, discarded) in [(AreaId::Deck, 0), (AreaId::Discard, 1)] {
+        for c in game.gs.areas.get(area) {
+            let enh = enhancement(c);
+            let enh_at = TALLY_ENHANCEMENTS
+                .iter()
+                .position(|&e| Some(e) == enh.as_deref())
+                .map_or(0, |i| i as u32 + 1);
+            let edition = match c.edition.map(|e| e.kind) {
+                None => 0,
+                Some(EditionKind::Negative) => 4,
+                Some(k) => TALLY_EDITIONS
+                    .iter()
+                    .position(|&t| t == k)
+                    .map_or(0, |i| i as u32 + 1),
+            };
+            let seal = TALLY_SEALS
+                .iter()
+                .position(|&s| c.seal == Some(s))
+                .map_or(0, |i| i as u32 + 1);
+            let bonus = c.ability.perma_bonus.max(0.0) as u32;
+            let played = u32::from(pillar && c.ability.played_this_ante);
+            if enh_at + edition + seal + bonus + played == 0 {
+                continue;
+            }
+            let face = c.base.filter(|_| enh.as_deref() != Some("STONE"));
+            let rank = face.map_or(0, |b| b.value as u32);
+            let suit = face
+                .and_then(|b| TALLY_SUITS.iter().position(|&s| s == b.suit))
+                .map_or(0, |i| i as u32 + 1);
+            rows.push([rank, suit, enh_at, edition, seal, bonus, played, discarded]);
+        }
+    }
+    rows.sort_unstable();
+    Json::Arr(
+        rows.into_iter()
+            .map(|r| Json::Arr(r.into_iter().map(|n| num(f64::from(n))).collect()))
+            .collect(),
+    )
+}
+
+/// What a player can see or work out that balatrobot's gamestate leaves out ([`compact`]'s
+/// `sight`).
+fn sight(g: &Game) -> Json {
+    let gs = &g.gs;
+    let rr = &gs.round_resets;
+    let cr = &gs.current_round;
+    let boss = rr.blind_choice(BlindSlot::Boss).map(|b| b.key());
+    let pillar = boss == Some("bl_pillar") && rr.blind_state(BlindSlot::Boss) != "Defeated";
+    let name = |n: Option<&'static str>| n.map_or(Json::Null, Json::str);
+    // The ante's voucher is rolled before a shop first shows it: at the run's start, and as a
+    // boss is beaten.
+    let voucher_shown = match gs.phase {
+        Phase::Shop | Phase::PackOpening | Phase::BlindSelect => gs.round >= 1.0,
+        Phase::SelectingHand => gs.round >= 2.0,
+        Phase::RoundEval => gs.round >= 2.0 && rr.blind_state(BlindSlot::Boss) != "Defeated",
+        Phase::GameOver => false,
+    };
+    let orbital = gs
+        .orbital_choices
+        .get(&format!("{}", rr.ante))
+        .map_or(Json::Null, |h| {
+            Json::obj([
+                ("Small", Json::str(h[0].name())),
+                ("Big", Json::str(h[1].name())),
+            ])
+        });
+    Json::obj([
+        ("special", special_cards(g, pillar)),
+        (
+            "hand",
+            Json::Arr(
+                gs.areas
+                    .get(AreaId::Hand)
+                    .iter()
+                    .map(|c| {
+                        Json::Arr(vec![
+                            num(f64::from(u8::from(c.ability.forced_selection))),
+                            num(f64::from(u8::from(c.ability.played_this_ante))),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        ("back", Json::str(gs.back.key())),
+        ("stake", num(gs.stake)),
+        ("hands", num(rr.hands)),
+        ("discards", num(rr.discards)),
+        (
+            "cashout",
+            num(if gs.phase == Phase::RoundEval {
+                gs.sim.pending_cashout
+            } else {
+                0.0
+            }),
+        ),
+        (
+            "voucher",
+            name(cr.voucher.filter(|_| voucher_shown).map(|c| c.key())),
+        ),
+        ("most_played", Json::str(cr.most_played_poker_hand.name())),
+        ("hands_played", num(gs.hands_played)),
+        ("unused_discards", num(gs.unused_discards)),
+        ("ecto_minus", num(gs.ecto_minus)),
+        ("boss_rerolled", Json::Bool(rr.boss_rerolled)),
+        ("queued_packs", count(gs.sim.pending_tag_packs.len())),
+        (
+            "gros_michel_extinct",
+            Json::Bool(
+                gs.sets
+                    .pool_flags
+                    .get("gros_michel_extinct")
+                    .is_some_and(|v| v.truthy()),
+            ),
+        ),
+        (
+            "bosses_used",
+            Json::Obj(
+                gs.sets
+                    .bosses_used
+                    .iter()
+                    .filter(|&(_, n)| n > 0.0)
+                    .map(|(b, n)| (b.key().to_owned(), num(n)))
+                    .collect(),
+            ),
+        ),
+        (
+            "targets",
+            Json::obj([
+                (
+                    "idol_card",
+                    Json::obj([
+                        ("rank", Json::str(cr.idol_card.1.name())),
+                        ("suit", Json::str(cr.idol_card.0.name())),
+                    ]),
+                ),
+                (
+                    "mail_card",
+                    Json::obj([("rank", Json::str(cr.mail_card.name()))]),
+                ),
+                (
+                    "ancient_card",
+                    Json::obj([("suit", name(cr.ancient_card.map(Suit::name)))]),
+                ),
+                (
+                    "castle_card",
+                    Json::obj([("suit", Json::str(cr.castle_card.name()))]),
+                ),
+            ]),
+        ),
+        (
+            "last_tarot_planet",
+            name(gs.last_tarot_planet.map(|c| c.key())),
+        ),
+        ("orbital", orbital),
+    ])
+}
+
 /// `extract_area` for a removed area: `cards` is gone, the last frame's count stays.
 fn stale_area((count, limit): (f64, f64)) -> Json {
     Json::obj([
@@ -450,11 +615,13 @@ pub fn gamestate(src: Source) -> Json {
 }
 
 /// [`gamestate`] of a run without its two bulky parts: the draw pile's `cards` (its `tally`,
-/// [`deck_tally`], stands in) and the hands' `example`s. Every other field is the same.
+/// [`deck_tally`], stands in) and the hands' `example`s, plus [`sight`]. Every other field is
+/// the same.
 pub fn compact(g: &Game) -> Json {
     let mut out = vec![("state", Json::str(state_name(Source::Run(g))))];
     run_fields(&g.gs, false, true, &mut out);
     area_fields(g, true, &mut out);
+    out.push(("sight", sight(g)));
     Json::obj(out)
 }
 
@@ -659,6 +826,19 @@ mod tests {
         let pair = small.get("hands").unwrap().get("Pair").unwrap();
         assert!(pair.get("example").is_none());
         assert_eq!(pair.get("chips"), Some(&Json::Num(10.0)));
+    }
+
+    #[test]
+    fn sight_lists_upgraded_cards_whole() {
+        let mut g = new_game("TEST123");
+        let special = |g: &Game| compact(g).get("sight").unwrap().get("special").cloned();
+        assert_eq!(special(&g), Some(Json::Arr(Vec::new())));
+        let mut deck = g.gs.areas.get_mut(AreaId::Deck);
+        deck[0].seal = Some(Seal::Red);
+        let (rank, suit) = (deck[0].base.unwrap().value, deck[0].base.unwrap().suit);
+        let suit = TALLY_SUITS.iter().position(|&s| s == suit).unwrap() + 1;
+        let row = [rank as usize, suit, 0, 0, 2, 0, 0, 0].map(|n| num(n as f64));
+        assert_eq!(special(&g), Some(Json::Arr(vec![Json::Arr(row.to_vec())])));
     }
 
     #[test]
