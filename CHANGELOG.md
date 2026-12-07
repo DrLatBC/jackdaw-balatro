@@ -5,6 +5,12 @@ while it is 0.x, a minor release (0.2 → 0.3) can break things, and a patch rel
 
 ## Unreleased
 
+### Fixed
+
+- **A joker that Ceremonial Dagger or Madness slices gives back its hand size before the
+  round's deal** (upstream #84, from 1.1.0), as in the game: a sliced Juggler now deals 8 cards,
+  not 9.
+
 ## [0.2.6] - 2026-11-11
 
 The engine plays the same runs as 0.2.5, with the same observations, masks and action tables:
